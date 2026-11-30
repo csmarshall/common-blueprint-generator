@@ -625,6 +625,18 @@ class View:
         s = self.to_sheet(line)
         return simplify_polyline(s, self.sheet.style.spacing.simplify_tolerance) if self.proj.from_mesh else s
 
+    def _bulk(self, polylines: Sequence[np.ndarray], **style: object) -> None:
+        """Draw `polylines` (sheet millimetres) as ONE line, a subpath each: one SVG path per line class instead of one per polyline.
+
+        The subpaths are joined by NaN rows, which matplotlib's path cleaner turns into a MOVETO in both the SVG and the Agg backends. Each subpath
+        starts its own dash pattern (SVG restarts stroke-dasharray at every moveto; so does Agg), as separate lines did.
+        """
+        if not polylines:
+            return
+        gap = np.full((1, 2), np.nan)
+        joined = np.concatenate([part for s in polylines for part in (s, gap)][:-1])
+        self.sheet.ax.plot(joined[:, 0], joined[:, 1], **style)  # type: ignore[arg-type]
+
     def draw(self, hidden: bool = True, centre_marks: bool = True) -> View:
         """Draw the hidden lines, then the visible lines, then a centre mark through every circle seen face on, then any section hatching.
 
@@ -637,11 +649,8 @@ class View:
             drawn = [self._on_paper(line) for line in self.proj.hidden]
             if self.proj.from_mesh:
                 drawn = _without_specks(drawn, self.sheet.style.spacing.simplify_tolerance)
-            for s in drawn:
-                self.sheet.ax.plot(s[:, 0], s[:, 1], color=pal.ink, lw=ln.hidden, alpha=ln.hidden_alpha, dashes=ln.hidden_dash, solid_capstyle="butt")
-        for line in self.proj.visible:
-            s = self._on_paper(line)
-            self.sheet.ax.plot(s[:, 0], s[:, 1], color=pal.ink, lw=ln.visible, solid_capstyle="round")
+            self._bulk(drawn, color=pal.ink, lw=ln.hidden, alpha=ln.hidden_alpha, dashes=ln.hidden_dash, solid_capstyle="butt")
+        self._bulk([self._on_paper(line) for line in self.proj.visible], color=pal.ink, lw=ln.visible, solid_capstyle="round")
         if centre_marks:
             for cx, cy, r in self.proj.circles:
                 c = self.to_sheet((cx, cy))[0]

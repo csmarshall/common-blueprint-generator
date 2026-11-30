@@ -6,11 +6,13 @@ under test. They cannot show that 0.02 mm is visually fine: that was judged by e
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
 import pytest
+from matplotlib.lines import Line2D
 
 import blueprint.geometry as geometry
 from blueprint.geometry import Projection, load_shape, project, section_view, simplify_polyline
@@ -19,8 +21,18 @@ from blueprint.sheet import Sheet, View
 from blueprint.style import Style
 
 
+def _subpaths(lines: Sequence[Line2D]) -> list[np.ndarray]:
+    """The polylines drawn, one per subpath: a view draws each line class as one Line2D whose polylines are separated by NaN rows."""
+    out: list[np.ndarray] = []
+    for line in lines:
+        xy = line.get_xydata()
+        cuts = np.flatnonzero(np.isnan(xy[:, 0]))
+        out.extend(part for part in np.split(xy, cuts) if len(part))
+    return [p[~np.isnan(p[:, 0])] for p in out]
+
+
 def _drawn_points(sheet: Sheet) -> int:
-    return sum(len(line.get_xdata()) for line in sheet.ax.lines)
+    return sum(len(p) for p in _subpaths(sheet.ax.lines))
 
 
 def _circle(n: int, r: float = 40.0) -> np.ndarray:
@@ -130,7 +142,7 @@ def test_hidden_specks_are_dropped_from_a_mesh_sheet_only() -> None:
         sheet = Sheet("B")
         before = len(sheet.ax.lines)
         View(sheet, Projection([speck], [speck, real], from_mesh=from_mesh), (100, 100), 1.0).draw()
-        assert len(sheet.ax.lines) - before == expected
+        assert len(_subpaths(sheet.ax.lines[before:])) == expected
 
 
 def _abutting(total: float, pieces: int, y: float = 0.0) -> list[np.ndarray]:
@@ -160,10 +172,9 @@ def test_abutting_sub_tolerance_hidden_fragments_survive_as_one_line() -> None:
     sheet = Sheet("B")
     before = len(sheet.ax.lines)
     View(sheet, Projection([np.array([[0.0, 9.0], [5.0, 9.0]])], chain_polylines(pieces) + [far], from_mesh=True), (100, 100), 1.0).draw()
-    drawn = sheet.ax.lines[before:]
+    drawn = _subpaths(sheet.ax.lines[before:])
     assert len(drawn) == 2  # the visible line and the chained hidden one; the speck is gone
-    hidden = drawn[0]
-    assert abs(float(np.ptp(hidden.get_xdata())) - 2.0) < 1e-9
+    assert abs(float(np.ptp(drawn[0][:, 0])) - 2.0) < 1e-9
 
 
 def test_hidden_lines_are_simplified_too() -> None:
@@ -186,9 +197,9 @@ def test_sewn_stl_sheet_is_smaller_than_unsimplified(block_stl: Path, monkeypatc
         first = len(sheet.ax.lines)
         for v in layout.views.values():
             v.draw()
-        lines = sheet.ax.lines[first:]
-        xs = np.concatenate([ln.get_xdata() for ln in lines])
-        return len(lines), sum(len(ln.get_xdata()) for ln in lines), (float(xs.min()), float(xs.max()))
+        lines = _subpaths(sheet.ax.lines[first:])
+        xs = np.concatenate([ln[:, 0] for ln in lines])
+        return len(lines), sum(len(ln) for ln in lines), (float(xs.min()), float(xs.max()))
 
     on, off = draw(True), draw(False)
     assert on[0] < off[0] and on[1] < off[1]
@@ -228,7 +239,7 @@ def _hidden_drawn(hidden: list[np.ndarray]) -> list[np.ndarray]:
     sheet = Sheet("B")
     before = len(sheet.ax.lines)
     View(sheet, Projection([np.array([[0.0, 9.0], [5.0, 9.0]])], hidden, from_mesh=True), (100, 100), 1.0).draw()
-    return [ln.get_xydata() for ln in sheet.ax.lines[before + 1 :]]
+    return _subpaths(sheet.ax.lines[before:-1])  # hidden is drawn first and the one visible line last
 
 
 def test_a_branching_network_of_sub_tolerance_pieces_survives() -> None:
