@@ -71,6 +71,7 @@ Sheet-millimetre distances used by the layout and the annotation helpers.
 | `caption_drop` | `7.0` | caption distance below a view's lowest annotation |
 | `centre_overrun` | `2.5` | centre mark run past a circle |
 | `label_knockout` | `0.4` | paper-colour margin round a centre-line label; lines stop short of it, as at a dimension value (mm) |
+| `simplify_tolerance` | `0.02` | most a mesh-sourced (STL) line may stray when its points are thinned, in paper mm: a fraction of a line width |
 | `cut_leg` | `6.0` | cutting-plane line's bent end, from the line to the arrow tip |
 
 ## Toggles
