@@ -32,7 +32,7 @@ from matplotlib.textpath import TextPath  # noqa: E402
 from matplotlib.transforms import Affine2D  # noqa: E402
 from scipy.ndimage import gaussian_filter  # noqa: E402
 
-from .geometry import Polyline, Projection, cross  # noqa: E402
+from .geometry import Polyline, Projection, cross, simplify_polyline  # noqa: E402
 from .licences import NONCOMMERCIAL_NOTE, Licence, icon  # noqa: E402
 from .readme import PROJECT_NAME, PROJECT_URL  # noqa: E402
 from .style import PT_PER_MM, SHEET_SIZES, SheetSize, Style, fmt, scale_label  # noqa: E402
@@ -569,6 +569,34 @@ class Sheet(Canvas):
             self.text(*at(dy), s, size, pal.dim, ha="center", va="center", rotation=tilt, weight=weight, alpha=0.9)
 
 
+def _without_specks(lines: list[np.ndarray], tolerance: float) -> list[np.ndarray]:
+    """`lines` less every connected group of them (lines sharing an end point) whose whole extent, as a bounding-box diagonal, is within `tolerance`.
+
+    Such a group is too small to show and only bloats a mesh sheet. A group is judged as a whole, so a long line (or a branching network) delivered as
+    many tiny pieces is kept. Order is preserved, so the output is deterministic.
+    """
+    parent: dict[tuple[float, float], tuple[float, float]] = {}
+
+    def find(node: tuple[float, float]) -> tuple[float, float]:
+        while parent[node] != node:
+            parent[node] = parent[parent[node]]
+            node = parent[node]
+        return node
+
+    keys = [(tuple(np.round(ln[0], 6).tolist()), tuple(np.round(ln[-1], 6).tolist())) for ln in lines]
+    for a, b in keys:
+        parent.setdefault(a, a)
+        parent.setdefault(b, b)
+        parent[find(a)] = find(b)
+    low: dict[tuple[float, float], np.ndarray] = {}
+    high: dict[tuple[float, float], np.ndarray] = {}
+    for ln, (a, _) in zip(lines, keys, strict=True):
+        root = find(a)
+        low[root] = np.minimum(low.get(root, ln.min(axis=0)), ln.min(axis=0))
+        high[root] = np.maximum(high.get(root, ln.max(axis=0)), ln.max(axis=0))
+    return [ln for ln, (a, _) in zip(lines, keys, strict=True) if float(np.hypot(*(high[find(a)] - low[find(a)]))) > tolerance]
+
+
 class View:
     """Projected geometry placed on a sheet (or any Canvas): model millimetres times `scale`, model origin at `origin` in sheet millimetres."""
 
@@ -592,6 +620,11 @@ class View:
         a, b = self.to_sheet((x0, y0))[0], self.to_sheet((x1, y1))[0]
         return float(a[0]), float(a[1]), float(b[0]), float(b[1])
 
+    def _on_paper(self, line: np.ndarray) -> np.ndarray:
+        """A polyline in sheet millimetres; a mesh-sourced one is simplified to the style's tolerance, which is in the same paper millimetres."""
+        s = self.to_sheet(line)
+        return simplify_polyline(s, self.sheet.style.spacing.simplify_tolerance) if self.proj.from_mesh else s
+
     def draw(self, hidden: bool = True, centre_marks: bool = True) -> View:
         """Draw the hidden lines, then the visible lines, then a centre mark through every circle seen face on, then any section hatching.
 
@@ -601,11 +634,13 @@ class View:
         ln, pal = st.lines, st.palette
         first_line, first_patch = len(self.sheet.ax.lines), len(self.sheet.ax.patches)
         if hidden:
-            for line in self.proj.hidden:
-                s = self.to_sheet(line)
+            drawn = [self._on_paper(line) for line in self.proj.hidden]
+            if self.proj.from_mesh:
+                drawn = _without_specks(drawn, self.sheet.style.spacing.simplify_tolerance)
+            for s in drawn:
                 self.sheet.ax.plot(s[:, 0], s[:, 1], color=pal.ink, lw=ln.hidden, alpha=ln.hidden_alpha, dashes=ln.hidden_dash, solid_capstyle="butt")
         for line in self.proj.visible:
-            s = self.to_sheet(line)
+            s = self._on_paper(line)
             self.sheet.ax.plot(s[:, 0], s[:, 1], color=pal.ink, lw=ln.visible, solid_capstyle="round")
         if centre_marks:
             for cx, cy, r in self.proj.circles:
@@ -777,7 +812,7 @@ class View:
         verts: list[list[float]] = []
         codes: list[np.uint8] = []
         for loop in loops:
-            s = self.to_sheet(loop)
+            s = self._on_paper(loop)
             verts.extend(s.tolist())
             codes.extend([MplPath.MOVETO] + [MplPath.LINETO] * (len(s) - 2) + [MplPath.CLOSEPOLY])
         if verts:

@@ -33,7 +33,7 @@ from OCP.TopAbs import TopAbs_Orientation, TopAbs_ShapeEnum
 from OCP.TopExp import TopExp_Explorer
 from OCP.TopoDS import TopoDS, TopoDS_Shape
 
-from .mesh import MeshModel, load_mesh, project_mesh, stl_triangle_count
+from .mesh import MeshModel, chain_polylines, load_mesh, project_mesh, stl_triangle_count
 
 log = logging.getLogger(__name__)
 
@@ -71,6 +71,7 @@ class Projection:
     clip: tuple[float, float, float] | None = None  # (cx, cy, r): only what lies inside this circle is drawn (see cropped)
     frame: tuple[Vec, Vec] | None = None  # unit (toward_viewer, up) of this view, to map model points and axes into it (View.centre_line)
     unit: float = 1.0  # view-plane mm per model mm: 1 from project(), times k in scaled(), so a model point still lands on the scaled geometry
+    from_mesh: bool = False  # projected from an STL: its polylines are dense facet chains, simplified when drawn (View.draw); exact geometry never is
 
     def bounds(self) -> tuple[float, float, float, float]:
         """(xmin, ymin, xmax, ymax) of the visible outline: exact from the curves when known, else from the sampled polylines.
@@ -97,6 +98,7 @@ class Projection:
             None if self.clip is None else (self.clip[0] * k, self.clip[1] * k, self.clip[2] * k),
             self.frame,
             self.unit * k,
+            self.from_mesh,
         )
 
     def cropped(self, centre: tuple[float, float], r: float) -> Projection:
@@ -114,6 +116,54 @@ class Projection:
             extent=(cx - r, cy - r, cx + r, cy + r),
             clip=(cx, cy, r),
         )
+
+
+class MeshShell(TopoDS_Shape):  # type: ignore[misc]
+    """A sewn shell built from an STL, marked so project() knows its polylines come from a mesh and not from exact geometry."""
+
+    def __init__(self, shape: TopoDS_Shape) -> None:
+        """Share `shape`'s geometry; OCP's constructor cannot copy-construct a subclass."""
+        super().__init__()
+        self.TShape(shape.TShape())
+        self.Location(shape.Location())
+        self.Orientation(shape.Orientation())
+
+
+def simplify_polyline(points: np.ndarray, tolerance: float) -> np.ndarray:
+    """Douglas-Peucker: the fewest of `points` that keep every dropped point within `tolerance` of the result; the two ends are always kept.
+
+    Pure numpy and tie-free (the first of equally distant points wins), so the same input gives the same bytes. Iterative, because a long chain would
+    overflow the recursion limit.
+    """
+    n = len(points)
+    if n <= 2:
+        return points
+    keep = np.zeros(n, bool)
+    keep[[0, -1]] = True
+    stack = [(0, n - 1)]
+    while stack:
+        i, j = stack.pop()
+        if j - i < 2:
+            continue
+        a, chord = points[i], points[j] - points[i]
+        offsets = points[i + 1 : j] - a
+        length = float(np.hypot(chord[0], chord[1]))
+        if length == 0.0:  # a closed loop: distance from the shared end point
+            dist = np.hypot(offsets[:, 0], offsets[:, 1])
+        else:
+            dist = np.abs(chord[0] * offsets[:, 1] - chord[1] * offsets[:, 0]) / length
+            # Past either end of the chord the nearest point is the end, not the line.
+            along = (offsets @ chord) / length
+            beyond_end = along > length
+            before_start = along < 0
+            dist = np.where(before_start, np.hypot(offsets[:, 0], offsets[:, 1]), dist)
+            dist = np.where(beyond_end, np.hypot(offsets[:, 0] - chord[0], offsets[:, 1] - chord[1]), dist)
+        k = int(np.argmax(dist))
+        if dist[k] > tolerance:
+            mid = i + 1 + k
+            keep[mid] = True
+            stack += [(i, mid), (mid, j)]
+    return points[keep]
 
 
 def load_shape(path: Path) -> Model:
@@ -141,7 +191,7 @@ def load_shape(path: Path) -> Model:
         shape = TopoDS_Shape()
         if not StlAPI_Reader().Read(shape, str(path)):
             raise ValueError(f"could not read STL file {path}")
-        shape = _clean_mesh(shape)
+        shape = MeshShell(_clean_mesh(shape))
         log.warning("%s is a mesh: curved features will draw as facets", path.name)
     else:
         raise ValueError(f"unsupported model format {path.suffix!r}: use .step, .stp or .stl")
@@ -225,7 +275,7 @@ def project(shape: Model, toward_viewer: Vec, up: Vec) -> Projection:
     out = HLRBRep_HLRToShape(algo)
     unit_t, unit_u = np.asarray(toward_viewer, float), np.asarray(up, float)
     unit_t, unit_u = unit_t / np.linalg.norm(unit_t), unit_u / np.linalg.norm(unit_u)  # callers may pass any length; the stored frame is unit
-    view = Projection([], [], frame=((*map(float, unit_t),), (*map(float, unit_u),)))  # type: ignore[arg-type]
+    view = Projection([], [], frame=((*map(float, unit_t),), (*map(float, unit_u),)), from_mesh=isinstance(shape, MeshShell))  # type: ignore[arg-type]
     box = Bnd_Box()
     for edge in _edges(out.VCompound()) + _edges(out.OutLineVCompound()):
         pts, kind, curve = _sample(edge)
@@ -243,8 +293,15 @@ def project(shape: Model, toward_viewer: Vec, up: Vec) -> Projection:
         raise ValueError(f"nothing is visible looking from {toward_viewer}: the part may be empty")
     lo, hi = box.CornerMin(), box.CornerMax()
     view.extent = (lo.X(), lo.Y(), hi.X(), hi.Y())
+    if view.from_mesh:
+        view = _chained(view)
     log.debug("projected toward %s: %d visible, %d hidden, %d circles", toward_viewer, len(view.visible), len(view.hidden), len(view.circles))
     return view
+
+
+def _chained(view: Projection) -> Projection:
+    """`view` with its visible and hidden polylines joined where they abut: HLR returns one per facet edge, and a whole line is what simplification needs."""
+    return replace(view, visible=chain_polylines(view.visible), hidden=chain_polylines(view.hidden))
 
 
 def _mesh_projection(mesh: MeshModel, toward_viewer: Vec, up: Vec) -> Projection:
@@ -253,7 +310,7 @@ def _mesh_projection(mesh: MeshModel, toward_viewer: Vec, up: Vec) -> Projection
     if not visible:
         raise ValueError(f"nothing is visible looking from {toward_viewer}: the part may be empty")
     log.debug("mesh projected toward %s: %d visible, %d hidden", toward_viewer, len(visible), len(hidden))
-    return Projection(visible, hidden, [p for p in visible if len(p) == 2])
+    return Projection(visible, hidden, [p for p in visible if len(p) == 2], from_mesh=True)
 
 
 def _keep_facet_silhouettes(shape: TopoDS_Shape, toward_viewer: Vec) -> None:
@@ -352,6 +409,8 @@ def section_view(shape: Model, origin: Vec, toward_viewer: Vec, up: Vec, depth: 
     if not loops:  # checked first: a plane clear of the part on the near side would leave nothing to project
         raise ValueError(f"the plane through {origin} facing {toward_viewer} does not cut the part")
     projection = project(beyond(shape, origin, toward, depth), toward, up_unit)
+    if isinstance(shape, MeshShell):  # beyond() returned a plain shape, so project() did not know this came from a mesh
+        projection = _chained(replace(projection, from_mesh=True))
     return replace(projection, hidden=[], section=loops)
 
 

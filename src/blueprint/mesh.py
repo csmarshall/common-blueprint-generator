@@ -303,33 +303,41 @@ def _morton(x: np.ndarray, y: np.ndarray) -> np.ndarray:
 
 def _chain(points: np.ndarray) -> list[np.ndarray]:
     """Join segments (n, 2, 2) end to end into polylines wherever exactly two meet at a point; endpoints compare exactly."""
-    n = len(points)
-    if n == 0:
+    if len(points) == 0:
         return []
     nodes, inverse = np.unique(points.reshape(-1, 2), axis=0, return_inverse=True)
-    ends = inverse.reshape(n, 2)
+    return [nodes[node_path] for node_path, _ in _chain_ids(inverse.reshape(-1, 2), len(nodes))]
+
+
+def _chain_ids(ends: np.ndarray, node_count: int) -> list[tuple[list[int], list[int]]]:
+    """Chains of edges given as (n, 2) node ids: for each chain, the nodes it passes through and the edges it uses, in order.
+
+    Edges join wherever exactly two meet at a node. The order is fixed by the node and edge numbering, so the same input chains the same way.
+    """
+    n = len(ends)
     flat = ends.reshape(-1)
     seg_of = np.repeat(np.arange(n), 2)
     order = np.argsort(flat, kind="stable")
-    bounds = np.searchsorted(flat[order], np.arange(len(nodes) + 1))
+    bounds = np.searchsorted(flat[order], np.arange(node_count + 1))
     incident = seg_of[order].tolist()
     lo_b = bounds.tolist()
     ends_l = ends.tolist()
     used = [False] * n
-    chains: list[list[int]] = []
+    chains: list[tuple[list[int], list[int]]] = []
 
-    def walk(node: int, seg: int) -> list[int]:
-        path = [node]
+    def walk(node: int, seg: int) -> tuple[list[int], list[int]]:
+        path, segs = [node], []
         while True:
             used[seg] = True
+            segs.append(seg)
             a, b = ends_l[seg]
             node = b if a == node else a
             path.append(node)
             if lo_b[node + 1] - lo_b[node] != 2:
-                return path
+                return path, segs
             nxt = [s for s in incident[lo_b[node] : lo_b[node + 1]] if s != seg]
             if not nxt or used[nxt[0]]:
-                return path
+                return path, segs
             seg = nxt[0]
 
     degree = np.diff(bounds)
@@ -340,7 +348,29 @@ def _chain(points: np.ndarray) -> list[np.ndarray]:
     for seg in range(n):  # what is left are closed loops
         if not used[seg]:
             chains.append(walk(ends_l[seg][0], seg))
-    return [nodes[c] for c in chains]
+    return chains
+
+
+def chain_polylines(lines: list[np.ndarray], decimals: int = 5) -> list[np.ndarray]:
+    """Join polylines whose ends meet (to `decimals` places) into longer ones wherever exactly two meet at a point.
+
+    A joint keeps the earlier line's point, so the outer ends of every chain stay exactly where they were. Used on the sewn-shell path, whose
+    hidden-line removal hands back one polyline per facet edge.
+    """
+    if len(lines) < 2:
+        return lines
+    ends = np.array([[ln[0], ln[-1]] for ln in lines])
+    nodes, inverse = np.unique(np.round(ends.reshape(-1, 2), decimals), axis=0, return_inverse=True)
+    out: list[np.ndarray] = []
+    for node_path, seg_path in _chain_ids(inverse.reshape(-1, 2), len(nodes)):
+        pieces: list[np.ndarray] = []
+        for node, seg in zip(node_path, seg_path, strict=False):
+            line = lines[seg]
+            start = np.round(line[0], decimals)
+            forward = bool(np.array_equal(start, nodes[node])) or len(line) < 2
+            pieces.append(line if forward else line[::-1])
+        out.append(np.concatenate([pieces[0]] + [piece[1:] for piece in pieces[1:]]))
+    return out
 
 
 def project_mesh(mesh: MeshModel, toward_viewer: tuple[float, float, float], up: tuple[float, float, float]) -> tuple[list[np.ndarray], list[np.ndarray]]:
