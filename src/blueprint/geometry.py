@@ -33,7 +33,7 @@ from OCP.TopAbs import TopAbs_Orientation, TopAbs_ShapeEnum
 from OCP.TopExp import TopExp_Explorer
 from OCP.TopoDS import TopoDS, TopoDS_Shape
 
-from .mesh import MeshModel, load_mesh, project_mesh, stl_triangle_count
+from .mesh import MeshModel, chain_polylines, load_mesh, project_mesh, stl_triangle_count
 
 log = logging.getLogger(__name__)
 
@@ -293,8 +293,15 @@ def project(shape: Model, toward_viewer: Vec, up: Vec) -> Projection:
         raise ValueError(f"nothing is visible looking from {toward_viewer}: the part may be empty")
     lo, hi = box.CornerMin(), box.CornerMax()
     view.extent = (lo.X(), lo.Y(), hi.X(), hi.Y())
+    if view.from_mesh:
+        view = _chained(view)
     log.debug("projected toward %s: %d visible, %d hidden, %d circles", toward_viewer, len(view.visible), len(view.hidden), len(view.circles))
     return view
+
+
+def _chained(view: Projection) -> Projection:
+    """`view` with its visible and hidden polylines joined where they abut: HLR returns one per facet edge, and a whole line is what simplification needs."""
+    return replace(view, visible=chain_polylines(view.visible), hidden=chain_polylines(view.hidden))
 
 
 def _mesh_projection(mesh: MeshModel, toward_viewer: Vec, up: Vec) -> Projection:
@@ -402,7 +409,9 @@ def section_view(shape: Model, origin: Vec, toward_viewer: Vec, up: Vec, depth: 
     if not loops:  # checked first: a plane clear of the part on the near side would leave nothing to project
         raise ValueError(f"the plane through {origin} facing {toward_viewer} does not cut the part")
     projection = project(beyond(shape, origin, toward, depth), toward, up_unit)
-    return replace(projection, hidden=[], section=loops, from_mesh=isinstance(shape, MeshShell))
+    if isinstance(shape, MeshShell):  # beyond() returned a plain shape, so project() did not know this came from a mesh
+        projection = _chained(replace(projection, from_mesh=True))
+    return replace(projection, hidden=[], section=loops)
 
 
 def sight_direction(toward_viewer: Vec, up: Vec, section_toward_viewer: Vec) -> tuple[float, float]:

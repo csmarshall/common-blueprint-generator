@@ -570,8 +570,8 @@ class Sheet(Canvas):
 
 
 def _is_speck(line: np.ndarray, tolerance: float) -> bool:
-    """True if every point of `line` lies within `tolerance` of its first: a hidden-line fragment too short to show, which only bloats a mesh sheet."""
-    return bool(np.all(np.hypot(line[:, 0] - line[0, 0], line[:, 1] - line[0, 1]) <= tolerance))
+    """True if `line` is no longer than `tolerance` end to end along its length: a whole hidden line too short to show, which only bloats a mesh sheet."""
+    return float(np.hypot(np.diff(line[:, 0]), np.diff(line[:, 1])).sum()) <= tolerance
 
 
 class View:
@@ -789,7 +789,7 @@ class View:
         verts: list[list[float]] = []
         codes: list[np.uint8] = []
         for loop in loops:
-            s = self.to_sheet(loop)
+            s = self._on_paper(loop)
             verts.extend(s.tolist())
             codes.extend([MplPath.MOVETO] + [MplPath.LINETO] * (len(s) - 2) + [MplPath.CLOSEPOLY])
         if verts:

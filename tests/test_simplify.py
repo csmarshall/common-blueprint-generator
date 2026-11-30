@@ -131,3 +131,94 @@ def test_hidden_specks_are_dropped_from_a_mesh_sheet_only() -> None:
         before = len(sheet.ax.lines)
         View(sheet, Projection([speck], [speck, real], from_mesh=from_mesh), (100, 100), 1.0).draw()
         assert len(sheet.ax.lines) - before == expected
+
+
+def _abutting(total: float, pieces: int, y: float = 0.0) -> list[np.ndarray]:
+    xs = np.linspace(0, total, pieces + 1)
+    return [np.array([[a, y], [b, y]]) for a, b in zip(xs[:-1], xs[1:], strict=True)]
+
+
+def test_chain_polylines_joins_abutting_pieces_keeping_the_outer_ends() -> None:
+    from blueprint.mesh import chain_polylines
+
+    pieces = _abutting(2.0, 200)
+    pieces[7], pieces[40] = pieces[7][::-1], pieces[40][::-1]  # direction and order must not matter
+    chained = chain_polylines(pieces[::-1])
+    assert len(chained) == 1 and len(chained[0]) == 201
+    assert {tuple(chained[0][0]), tuple(chained[0][-1])} == {(0.0, 0.0), (2.0, 0.0)}
+    t_junction = [*_abutting(2.0, 2), np.array([[1.0, 0.0], [1.0, 1.0]])]
+    assert len(chain_polylines(t_junction)) == 3  # three lines meet: nothing is joined
+    assert [c.tobytes() for c in chain_polylines(pieces)] == [c.tobytes() for c in chain_polylines(pieces)]
+
+
+def test_abutting_sub_tolerance_hidden_fragments_survive_as_one_line() -> None:
+    """A 2 mm hidden line delivered as 200 pieces of 0.01 mm is one line, not 200 specks to drop."""
+    from blueprint.mesh import chain_polylines
+
+    pieces = _abutting(2.0, 200)
+    far = np.array([[50.0, 50.0], [50.01, 50.0]])  # a real, isolated speck
+    sheet = Sheet("B")
+    before = len(sheet.ax.lines)
+    View(sheet, Projection([np.array([[0.0, 9.0], [5.0, 9.0]])], chain_polylines(pieces) + [far], from_mesh=True), (100, 100), 1.0).draw()
+    drawn = sheet.ax.lines[before:]
+    assert len(drawn) == 2  # the visible line and the chained hidden one; the speck is gone
+    hidden = drawn[0]
+    assert abs(float(np.ptp(hidden.get_xdata())) - 2.0) < 1e-9
+
+
+def test_hidden_lines_are_simplified_too() -> None:
+    sheet = Sheet("B")
+    before = _drawn_points(sheet)
+    View(sheet, Projection([_circle(10)], [_circle(3000)], from_mesh=True), (150, 150), 1.0).draw()
+    assert _drawn_points(sheet) - before < 600
+
+
+def test_sewn_stl_sheet_is_smaller_than_unsimplified(block_stl: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The OCC-from-STL path: HLR gives one polyline per facet edge; chained and thinned the sheet draws fewer, and the same overall outline."""
+    from blueprint.layout import auto_sheet
+
+    def draw(simplify: bool) -> tuple[int, int, tuple[float, float]]:
+        with monkeypatch.context() as m:
+            if not simplify:  # the sheet as it was drawn before this change: one polyline per facet edge, nothing thinned
+                m.setattr(geometry, "_chained", lambda view: replace(view, from_mesh=False))
+            sheet = Sheet("B")
+            layout = auto_sheet(sheet, load_shape(block_stl), views=("FRONT", "TOP", "RIGHT"))
+        first = len(sheet.ax.lines)
+        for v in layout.views.values():
+            v.draw()
+        lines = sheet.ax.lines[first:]
+        xs = np.concatenate([ln.get_xdata() for ln in lines])
+        return len(lines), sum(len(ln.get_xdata()) for ln in lines), (float(xs.min()), float(xs.max()))
+
+    on, off = draw(True), draw(False)
+    assert on[0] < off[0] and on[1] < off[1]
+    assert on[2] == pytest.approx(off[2])
+
+
+def test_step_render_is_identical_with_simplification_in_the_code(block_step: Path, tmp_path: Path) -> None:
+    """A STEP model drawn with the mesh gate forced off and left as it is give the same lines, point for point."""
+    from blueprint.layout import auto_sheet
+
+    def lines(force_off: bool) -> list[bytes]:
+        sheet = Sheet("B")
+        layout = auto_sheet(sheet, load_shape(block_step), views=("FRONT", "TOP", "RIGHT", "ISOMETRIC"))
+        for v in layout.views.values():
+            assert not v.proj.from_mesh
+            if force_off:
+                v.proj = replace(v.proj, from_mesh=False)
+            v.draw()
+        return [ln.get_xydata().tobytes() for ln in sheet.ax.lines]
+
+    assert lines(True) == lines(False)
+
+
+def test_cropped_and_sectioned_mesh_views_draw(block_stl: Path) -> None:
+    sheet = Sheet("B")
+    occ = load_shape(block_stl)
+    section = section_view(occ, (12, 0, 0), (1, 0, 0), (0, 1, 0))
+    assert section.from_mesh and section.section
+    View(sheet, section, (100, 100), 2.0).draw()
+    crop = project(occ, (0, 0, 1), (0, 1, 0)).cropped((12, 12), 6.0)
+    assert crop.from_mesh and crop.clip is not None
+    View(sheet, crop, (100, 100), 2.0).draw()
+    assert sheet.ax.patches  # the hatch of the mesh section went through the same simplification
