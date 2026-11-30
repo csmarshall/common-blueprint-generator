@@ -222,3 +222,48 @@ def test_cropped_and_sectioned_mesh_views_draw(block_stl: Path) -> None:
     assert crop.from_mesh and crop.clip is not None
     View(sheet, crop, (100, 100), 2.0).draw()
     assert sheet.ax.patches  # the hatch of the mesh section went through the same simplification
+
+
+def _hidden_drawn(hidden: list[np.ndarray]) -> list[np.ndarray]:
+    sheet = Sheet("B")
+    before = len(sheet.ax.lines)
+    View(sheet, Projection([np.array([[0.0, 9.0], [5.0, 9.0]])], hidden, from_mesh=True), (100, 100), 1.0).draw()
+    return [ln.get_xydata() for ln in sheet.ax.lines[before + 1 :]]
+
+
+def test_a_branching_network_of_sub_tolerance_pieces_survives() -> None:
+    """A 2 mm hidden line of 0.01 mm pieces with a 0.01 mm tick at every node: every node has degree 3, so nothing chains, yet the whole shows."""
+    spine = _abutting(2.0, 200)
+    ticks = [np.array([[x, 0.0], [x, 0.01]]) for x in np.linspace(0, 2.0, 201)]
+    assert len(_hidden_drawn(spine + ticks)) == 401
+
+
+def test_a_duplicated_network_of_sub_tolerance_pieces_survives() -> None:
+    pieces = _abutting(2.0, 200)
+    assert len(_hidden_drawn(pieces + [p[::-1].copy() for p in pieces])) == 400
+
+
+def test_a_tiny_isolated_network_is_dropped_as_a_whole() -> None:
+    tiny = [np.array([[10.0, 10.0], [10.01, 10.0]]), np.array([[10.01, 10.0], [10.01, 10.01]]), np.array([[10.01, 10.01], [10.0, 10.0]])]
+    assert _hidden_drawn(tiny) == []  # a 0.01 mm triangle of three pieces
+
+
+def test_a_section_of_a_sewn_stl_has_its_pieces_chained(block_stl: Path) -> None:
+    """section_view must chain the mesh result like project() does: nothing left in it still joins end to end."""
+    from blueprint.mesh import chain_polylines
+
+    occ = load_shape(block_stl)
+    section = section_view(occ, (12, 0, 0), (1, 0, 0), (0, 1, 0))
+    assert len(chain_polylines(section.visible)) == len(section.visible)
+    unchained = geometry.project(occ, (1, 0, 0), (0, 1, 0))
+    assert not unchained.from_mesh or len(unchained.visible) <= len(section.visible) + 50  # project() chains too, so the two are comparable
+
+
+def test_the_hatch_of_a_mesh_section_is_simplified() -> None:
+    loop = _circle(3000)
+    counts = {}
+    for from_mesh in (True, False):
+        sheet = Sheet("B")
+        View(sheet, Projection([_circle(10)], [], from_mesh=from_mesh), (150, 150), 1.0).hatch([loop])
+        counts[from_mesh] = len(sheet.ax.patches[-1].get_path().vertices)
+    assert counts[True] < 600 < counts[False]

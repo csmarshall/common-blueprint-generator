@@ -569,9 +569,32 @@ class Sheet(Canvas):
             self.text(*at(dy), s, size, pal.dim, ha="center", va="center", rotation=tilt, weight=weight, alpha=0.9)
 
 
-def _is_speck(line: np.ndarray, tolerance: float) -> bool:
-    """True if `line` is no longer than `tolerance` end to end along its length: a whole hidden line too short to show, which only bloats a mesh sheet."""
-    return float(np.hypot(np.diff(line[:, 0]), np.diff(line[:, 1])).sum()) <= tolerance
+def _without_specks(lines: list[np.ndarray], tolerance: float) -> list[np.ndarray]:
+    """`lines` less every connected group of them (lines sharing an end point) whose whole extent, as a bounding-box diagonal, is within `tolerance`.
+
+    Such a group is too small to show and only bloats a mesh sheet. A group is judged as a whole, so a long line (or a branching network) delivered as
+    many tiny pieces is kept. Order is preserved, so the output is deterministic.
+    """
+    parent: dict[tuple[float, float], tuple[float, float]] = {}
+
+    def find(node: tuple[float, float]) -> tuple[float, float]:
+        while parent[node] != node:
+            parent[node] = parent[parent[node]]
+            node = parent[node]
+        return node
+
+    keys = [(tuple(np.round(ln[0], 6).tolist()), tuple(np.round(ln[-1], 6).tolist())) for ln in lines]
+    for a, b in keys:
+        parent.setdefault(a, a)
+        parent.setdefault(b, b)
+        parent[find(a)] = find(b)
+    low: dict[tuple[float, float], np.ndarray] = {}
+    high: dict[tuple[float, float], np.ndarray] = {}
+    for ln, (a, _) in zip(lines, keys, strict=True):
+        root = find(a)
+        low[root] = np.minimum(low.get(root, ln.min(axis=0)), ln.min(axis=0))
+        high[root] = np.maximum(high.get(root, ln.max(axis=0)), ln.max(axis=0))
+    return [ln for ln, (a, _) in zip(lines, keys, strict=True) if float(np.hypot(*(high[find(a)] - low[find(a)]))) > tolerance]
 
 
 class View:
@@ -611,10 +634,10 @@ class View:
         ln, pal = st.lines, st.palette
         first_line, first_patch = len(self.sheet.ax.lines), len(self.sheet.ax.patches)
         if hidden:
-            for line in self.proj.hidden:
-                s = self._on_paper(line)
-                if self.proj.from_mesh and _is_speck(s, self.sheet.style.spacing.simplify_tolerance):
-                    continue
+            drawn = [self._on_paper(line) for line in self.proj.hidden]
+            if self.proj.from_mesh:
+                drawn = _without_specks(drawn, self.sheet.style.spacing.simplify_tolerance)
+            for s in drawn:
                 self.sheet.ax.plot(s[:, 0], s[:, 1], color=pal.ink, lw=ln.hidden, alpha=ln.hidden_alpha, dashes=ln.hidden_dash, solid_capstyle="butt")
         for line in self.proj.visible:
             s = self._on_paper(line)
