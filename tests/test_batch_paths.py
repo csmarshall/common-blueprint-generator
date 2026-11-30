@@ -77,3 +77,27 @@ def test_dashes_restart_at_each_polyline() -> None:
 def test_output_is_deterministic() -> None:
     hidden, visible = [_zigzag(i) for i in range(50)], [_zigzag(i + 100) for i in range(50)]
     assert _svg(_draw(hidden, visible)) == _svg(_draw(hidden, visible))
+
+
+def test_axis_aligned_lines_are_batched_apart_and_snapped() -> None:
+    """Agg snaps an all-horizontal/vertical path to pixel centres; batched with curves it would not be, so the crisp edges of a box would blur."""
+    box = np.array([[0.0, 0.0], [20.0, 0.0], [20.0, 10.0], [0.0, 10.0], [0.0, 0.0]])
+    sheet = Sheet("B")
+    View(sheet, Projection([box, _zigzag(1), _zigzag(2)], []), (100, 100), 1.0).draw()
+    snaps = sorted(line.get_snap() for line in sheet.ax.lines if len(line.get_xydata()) in (5, 17))
+    assert snaps == [False, True]
+
+
+def test_a_box_rasterises_the_same_among_other_lines() -> None:
+    box = np.array([[0.0, 0.0], [20.0, 0.0], [20.0, 10.0], [0.0, 10.0], [0.0, 0.0]])
+
+    def raster(visible: list[np.ndarray]) -> np.ndarray:
+        sheet = Sheet("B")
+        view = View(sheet, Projection(visible, []), (100, 100), 1.0).draw()
+        sheet.fig.canvas.draw()
+        img = np.asarray(sheet.fig.canvas.buffer_rgba())[..., :3].astype(int)  # type: ignore[attr-defined]
+        (x0, y0), (x1, y1) = view.to_sheet(box[0])[0], view.to_sheet(box[2])[0]
+        sx, sy = img.shape[1] / sheet.w, img.shape[0] / sheet.h
+        return img[int((sheet.h - y1) * sy) - 3 : int((sheet.h - y0) * sy) + 3, int(x0 * sx) - 3 : int(x1 * sx) + 3]
+
+    assert np.array_equal(raster([box]), raster([box, *[_zigzag(i) + 200 for i in range(40)]]))

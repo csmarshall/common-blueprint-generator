@@ -569,6 +569,16 @@ class Sheet(Canvas):
             self.text(*at(dy), s, size, pal.dim, ha="center", va="center", rotation=tilt, weight=weight, alpha=0.9)
 
 
+AGG_SNAP_MAX_VERTICES = 1024  # matplotlib's Agg path snapper never snaps a path with more vertices than this
+AXIS_ALIGNED_TOL = 1e-6  # mm on paper; far inside the 1e-4 px the snapper itself allows
+
+
+def _axis_aligned(line: np.ndarray) -> bool:
+    """True if every segment of `line` is horizontal or vertical, the case matplotlib's Agg backend snaps to pixel centres."""
+    d = np.abs(np.diff(line, axis=0))
+    return bool(np.all((d[:, 0] <= AXIS_ALIGNED_TOL) | (d[:, 1] <= AXIS_ALIGNED_TOL)))
+
+
 def _without_specks(lines: list[np.ndarray], tolerance: float) -> list[np.ndarray]:
     """`lines` less every connected group of them (lines sharing an end point) whose whole extent, as a bounding-box diagonal, is within `tolerance`.
 
@@ -626,16 +636,22 @@ class View:
         return simplify_polyline(s, self.sheet.style.spacing.simplify_tolerance) if self.proj.from_mesh else s
 
     def _bulk(self, polylines: Sequence[np.ndarray], **style: object) -> None:
-        """Draw `polylines` (sheet millimetres) as ONE line, a subpath each: one SVG path per line class instead of one per polyline.
+        """Draw `polylines` (sheet millimetres) as one line per snapping class, a subpath each: a few SVG paths instead of one per polyline.
 
         The subpaths are joined by NaN rows, which matplotlib's path cleaner turns into a MOVETO in both the SVG and the Agg backends. Each subpath
         starts its own dash pattern (SVG restarts stroke-dasharray at every moveto; so does Agg), as separate lines did.
+
+        Agg snaps a path to pixel centres only if all of it is axis-aligned and it has few vertices, so a batch would lose the crisp look the
+        rectilinear lines had on their own. The axis-aligned polylines are therefore batched apart, with snapping forced on, and the rest with it off.
         """
-        if not polylines:
-            return
+        groups: dict[bool, list[np.ndarray]] = {True: [], False: []}
+        for s in polylines:
+            groups[len(s) <= AGG_SNAP_MAX_VERTICES and _axis_aligned(s)].append(s)
         gap = np.full((1, 2), np.nan)
-        joined = np.concatenate([part for s in polylines for part in (s, gap)][:-1])
-        self.sheet.ax.plot(joined[:, 0], joined[:, 1], **style)  # type: ignore[arg-type]
+        for snap, parts in groups.items():
+            if parts:
+                joined = np.concatenate([part for s in parts for part in (s, gap)][:-1])
+                self.sheet.ax.plot(joined[:, 0], joined[:, 1], snap=snap, **style)  # type: ignore[arg-type]
 
     def draw(self, hidden: bool = True, centre_marks: bool = True) -> View:
         """Draw the hidden lines, then the visible lines, then a centre mark through every circle seen face on, then any section hatching.
