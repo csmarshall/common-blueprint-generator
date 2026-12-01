@@ -101,3 +101,25 @@ def test_a_box_rasterises_the_same_among_other_lines() -> None:
         return img[int((sheet.h - y1) * sy) - 3 : int((sheet.h - y0) * sy) + 3, int(x0 * sx) - 3 : int(x1 * sx) + 3]
 
     assert np.array_equal(raster([box]), raster([box, *[_zigzag(i) + 200 for i in range(40)]]))
+
+
+def _staircase(n: int) -> np.ndarray:
+    """An axis-aligned polyline of n vertices (alternating horizontal and vertical steps)."""
+    k = np.arange(n)
+    return np.column_stack([(k + 1) // 2 * 0.1, k // 2 * 0.1])
+
+
+def test_axis_aligned_polylines_over_the_snap_vertex_limit_are_not_snapped() -> None:
+    """Agg never snaps a path of more than 1024 vertices, so a long staircase (1500 vertices, a literal so the test does not follow the constant) goes to the unsnapped group."""
+    sheet = Sheet("B")
+    View(sheet, Projection([_staircase(1500), _staircase(20) + 100], []), (100, 100), 1.0).draw()
+    by_size = {len(line.get_xydata()): line.get_snap() for line in sheet.ax.lines}
+    assert by_size[1500] is False and by_size[20] is True
+
+
+def test_matplotlib_simplification_merges_or_drops_no_subpath() -> None:
+    """Batching puts every polyline through matplotlib's path simplifier; short ones, on both sides of its threshold, must all survive as subpaths."""
+    short = [np.array([[i * 0.7, 0.0], [i * 0.7 + 0.05, 0.02]]) for i in range(150)]
+    svg = _svg(_draw(short, short))
+    data = max(re.findall(r' d="([^"]*)"', svg), key=lambda d: d.count("M"))
+    assert data.count("M") == 150
