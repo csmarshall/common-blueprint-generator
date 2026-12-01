@@ -110,7 +110,10 @@ def _staircase(n: int) -> np.ndarray:
 
 
 def test_axis_aligned_polylines_over_the_snap_vertex_limit_are_not_snapped() -> None:
-    """Agg never snaps a path of more than 1024 vertices, so a long staircase (1500 vertices, a literal so the test does not follow the constant) goes to the unsnapped group."""
+    """Agg never snaps a path of more than 1024 vertices, so a long staircase goes to the unsnapped group.
+
+    The 1500 vertices are a literal, so the test does not follow the constant.
+    """
     sheet = Sheet("B")
     View(sheet, Projection([_staircase(1500), _staircase(20) + 100], []), (100, 100), 1.0).draw()
     by_size = {len(line.get_xydata()): line.get_snap() for line in sheet.ax.lines}
